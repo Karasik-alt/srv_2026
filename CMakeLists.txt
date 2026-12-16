@@ -29,4 +29,4 @@ add_executable(lab_7_tcp_server lab_7/tcp_server.cpp)
 add_executable(lab_7_tcp_client lab_7/tcp_client.cpp)
 
 # Сборка Лабы 8
-#add_executable(lab_8 lab_8/main.cpp)
+add_executable(lab_8 lab_8/main.cpp)

@@ -27,14 +27,14 @@ void Func(string name) {
 
 int main() {
 
-/*
+ 
     // Пункт 1.1
 
     string s = "01234";
     for (unsigned int i = s.size() - 1; i >= 0; i--) {
         cout << s[i] << endl;
     }
-*/
+
 
 
    /*  
@@ -50,7 +50,7 @@ int main() {
     double seconds = double(end - start) / CLOCKS_PER_SEC;
     cout << "Sum = " << sum << endl;
     cout << "Time = " << seconds << " seconds" << endl;
-      */
+    
 
 
     // Пункт 1.3
@@ -75,5 +75,5 @@ int main() {
    
     system("pause");
     return 0;
-  
+    */
 }
