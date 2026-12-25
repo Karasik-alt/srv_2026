@@ -10,6 +10,7 @@
 #include <iomanip>
 #include <windows.h>
 #include <psapi.h>
+#include <algorithm>
 
 #pragma comment(lib, "psapi.lib")
 
@@ -20,10 +21,13 @@ struct Position {
     double y;
 };
 
-constexpr double DX = 1e-3;
+constexpr int N = 4000;
+constexpr double DX = 4.0 / N;
 constexpr double EPS = 1e-9;
 constexpr int NUM_READERS = 4;
 constexpr int EXPERIMENT_SECONDS = 30;
+constexpr int MAX_BATCH = 20;
+constexpr unsigned SEED = 12345;
 
 struct Node {
     Position pos;
@@ -42,6 +46,8 @@ array<atomic<uint64_t>, NUM_READERS> reader_versions_read;
 array<atomic<uint64_t>, NUM_READERS> reader_errors;
 array<atomic<uint64_t>, NUM_READERS> reader_nodes_total;
 
+deque<pair<uint64_t, Node*>> trash;
+
 double make_y(double x) {
     return -x * x + 4.0 * x;
 }
@@ -53,6 +59,8 @@ bool validate_snapshot(Node* snapshot, size_t& out_count) {
     const Node* prev = nullptr;
     for (const Node* cur = snapshot; cur != nullptr; cur = cur->next) {
         out_count++;
+        if (out_count > N + 1) return false;
+
         double x = cur->pos.x;
         double y = cur->pos.y;
 
@@ -64,7 +72,7 @@ bool validate_snapshot(Node* snapshot, size_t& out_count) {
         if (std::fabs(y - expected_y) > EPS) return false;
 
         if (prev) {
-            double dx = std::fabs(x - prev->pos.x);
+            double dx = prev->pos.x - cur->pos.x;
             if (std::fabs(dx - DX) > EPS) return false;
         }
         prev = cur;
@@ -76,8 +84,9 @@ void reader_thread(int id) {
     while (!stop_flag.load(memory_order_acquire)) {
         uint64_t e = global_epoch.load(memory_order_acquire);
         reader_epoch[id].store(e, memory_order_release);
-
+        atomic_thread_fence(memory_order_seq_cst);
         Node* snapshot = head.load(memory_order_acquire);
+
         size_t count = 0;
         bool ok = validate_snapshot(snapshot, count);
 
@@ -101,12 +110,12 @@ uint64_t min_active_reader_epoch() {
 }
 
 void writer_thread() {
-    mt19937 rng(12345); // фиксированный seed
+    mt19937 rng(12345);// фиксированный сид
     uniform_real_distribution<double> dist(0.0, 1.0);
+    uniform_int_distribution<int> batch_dist(1, 20);
 
     deque<pair<uint64_t, Node*>> trash;
     size_t cur_size = 0;
-    int dir = 1;
 
     auto reclaim = [&]() {
         uint64_t min_e = min_active_reader_epoch();
@@ -123,57 +132,51 @@ void writer_thread() {
 
     while (!stop_flag.load(memory_order_acquire)) {
         bool do_push;
-        if (cur_size < 500) do_push = true;
-        else if (cur_size > 1000) do_push = false;
+        if (cur_size == 0) do_push = true;
+        else if (cur_size == N + 1) do_push = false;
         else do_push = dist(rng) < 0.5;
 
+        int k = batch_dist(rng);
+
         if (do_push) {
+            k = min(k, (int)(N + 1 - cur_size));
             Node* old_head = head.load(memory_order_relaxed);
-            double x0;
-            if (!old_head) {
-                x0 = (dir == 1 ? -DX : 4.0 + DX);
+            Node* node = old_head;
+            for (int j = 0; j < k; ++j) {
+                double x = 4.0 * (cur_size + j) / N;
+                node = new Node({ x, make_y(x) }, node);
             }
-            else {
-                x0 = old_head->pos.x;
-            }
-
-            double next_x = x0 + dir * DX;
-            if (next_x > 4.0 + EPS) {
-                dir = -1;
-                next_x = x0 + dir * DX;
-            }
-            else if (next_x < -EPS) {
-                dir = 1;
-                next_x = x0 + dir * DX;
-            }
-
-            Position p{ next_x, make_y(next_x) };
-            Node* node = new Node(p, old_head);
             head.store(node, memory_order_release);
-            cur_size++;
+            cur_size += k;
             writer_versions_created.fetch_add(1, memory_order_relaxed);
         }
+        // Проблема была здесь, повялялась гонка
         else {
-            Node* old_head = head.load(memory_order_relaxed);
-            if (old_head) {
-                Node* new_head = old_head->next;
-                uint64_t ep = global_epoch.fetch_add(1, memory_order_acq_rel);
-                trash.emplace_back(ep, old_head);
+            k = min(k, (int)cur_size);
+            if (k > 0) {
+                Node* old_head = head.load(memory_order_relaxed);
+                Node* new_head = old_head;
+                for (int j = 0; j < k; ++j) {
+                    new_head = new_head->next;
+                }
                 head.store(new_head, memory_order_release);
-                cur_size--;
+
+                uint64_t ep = global_epoch.fetch_add(1, memory_order_acq_rel) + 1;
+                for (int j = 0; j < k; ++j) {
+                    Node* next = old_head->next;
+                    trash.emplace_back(ep, old_head);
+                    old_head = next;
+                }
+
+                cur_size -= k;
                 writer_versions_created.fetch_add(1, memory_order_relaxed);
             }
         }
 
         reclaim();
     }
-
-    // Финальная очистка
-    while (!trash.empty()) {
-        delete trash.front().second;
-        trash.pop_front();
-    }
 }
+
 
 SIZE_T get_working_set_bytes() {
     PROCESS_MEMORY_COUNTERS pmc;
@@ -196,7 +199,8 @@ int main() {
 
     cout << "Запуск стресс-теста: " << EXPERIMENT_SECONDS << " сек, 1 писатель, "
         << NUM_READERS << " читателя" << endl;
-    cout << "Шаг DX = " << DX << ", EPS = " << EPS << ", seed = 12345" << endl;
+    cout << "Шаг N = " << N << ", DX = " << DX << ", EPS = " << EPS
+        << ", MAX_BATCH = " << MAX_BATCH << ", seed = " << SEED << endl;
 
     vector<thread> readers;
     for (int i = 0; i < NUM_READERS; ++i) {
@@ -222,6 +226,17 @@ int main() {
 
     writer.join();
     for (auto& t : readers) t.join();
+    while (!trash.empty()) {
+        delete trash.front().second;
+        trash.pop_front();
+    }
+
+    Node* cur = head.load(memory_order_relaxed);
+    while (cur) {
+        Node* next = cur->next;
+        delete cur;
+        cur = next;
+    }
 
     double avg_mb = (samples > 0) ? (double(sum_ws) / samples / (1024.0 * 1024.0)) : 0.0;
     double peak_mb = double(peak_ws) / (1024.0 * 1024.0);
